@@ -1,0 +1,304 @@
+#!/bin/bash
+
+# MIT License
+#
+# Copyright (c) 2025 ljn0099
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+TARGET="rp2350-riscv"
+SPEED=5000
+ACTION=""
+FILE=""
+
+OPENOCD_BIN=$(command -v rpi-openocd || command -v openocd)
+if [[ -z "$OPENOCD_BIN" ]]; then
+    echo "Error: OpenOCD not found. Install rpi-openocd or openocd and make sure it's in your PATH."
+    exit 1
+fi
+
+SERIAL_PORT="/dev/ttyDebug"
+SERIAL_BAUDRATE=115200
+
+VALID_TARGETS=("rp2040" "rp2350" "rp2350-riscv")
+VALID_ACTIONS=("load" "reboot" "debug-server" "halt" "reset-halt" "resume" "serial")
+NO_TARGET_NEEDED=("serial")
+
+function check_target() {
+    local input="$1"
+    if [[ -z "$input" ]]; then
+        return 2
+    fi
+    for t in "${VALID_TARGETS[@]}"; do
+        if [[ "$t" == "$input" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+function check_action() {
+    local input="$1"
+    if [[ -z "$input" ]]; then
+        return 2  # Vacío
+    fi
+    for a in "${VALID_ACTIONS[@]}"; do
+        if [[ "$a" == "$input" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+function requires_target() {
+    local act="$1"
+    for a in "${NO_TARGET_NEEDED[@]}"; do
+        if [[ "$a" == "$act" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+function show_help() {
+    local SCRIPT_NAME
+    SCRIPT_NAME=$(basename "$0")
+
+    echo "Usage: $SCRIPT_NAME [OPTIONS]"
+    echo
+    echo "Options:"
+    echo
+    echo "  -t, --target TARGET"
+    echo "      Target device (default: rp2350-riscv). Valid values:"
+
+    local i=0
+    for t in "${VALID_TARGETS[@]}"; do
+        printf "        %d) %s\n" "$i" "$t"
+        ((i++))
+    done
+
+    echo
+    echo "  -s, --speed SPEED"
+    echo "      OpenOCD adapter speed in kHz (default: 5000)"
+    echo
+    echo "  -a, --action ACTION"
+    echo "      Action to perform. Valid values:"
+
+    i=0
+    for a in "${VALID_ACTIONS[@]}"; do
+        printf "        %d) %s\n" "$i" "$a"
+        ((i++))
+    done
+
+    echo
+    echo "  -f, --file FILE"
+    echo "      Binary or ELF file to load (required for 'load')"
+    echo
+    echo "  -p, --serial PATH"
+    echo "      Serial device path (default: /dev/ttyDebug)"
+    echo
+    echo "  -b, --baudrate BAUD"
+    echo "      Serial baudrate (default: 115200)"
+    echo
+    echo "  -h, --help"
+    echo "      Show this help message and exit"
+    echo
+    echo "Examples:"
+    echo
+    echo "  Flash firmware to rp2040:"
+    echo "    $SCRIPT_NAME --target 2 --action 0 --file main.elf"
+    echo
+    echo "  Connect to serial console:"
+    echo "    $SCRIPT_NAME --action serial --serial /dev/ttyUSB0 --baudrate 115200"
+    echo
+    echo "  Start OpenOCD debug server:"
+    echo "    $SCRIPT_NAME -t 0 --action 2"
+    echo
+}
+
+VALID_ARGS=$(getopt -o t:s:a:f:p:b:h --long target:,speed:,action:,file:,serial:,baudrate:,help -- "$@")
+if [[ $? -ne 0 ]]; then
+    exit 1;
+fi
+
+if [[ $# -eq 0 ]]; then
+    show_help
+    exit 0
+fi
+
+eval set -- "$VALID_ARGS"
+while [ : ]; do
+    case "$1" in
+        -t | --target)
+            TARGET="$2"
+            shift 2
+            ;;
+        -s | --speed)
+            SPEED="$2"
+            shift 2
+            ;;
+        -a | --action)
+            ACTION="$2"
+            shift 2
+            ;;
+        -f | --file)
+            FILE="$2"
+            shift 2
+            ;;
+        -h | --help)
+            show_help
+            exit 0
+            ;;
+        -p | --serial)
+            SERIAL_PORT=$2
+            shift 2;
+            ;;
+        -b | --baudrate)
+            SERIAL_BAUDRATE=$2
+            shift 2;
+            ;;
+        --)
+            shift; 
+            break 
+            ;;
+    esac
+done
+
+# For target:
+if [[ "$TARGET" =~ ^[0-9]+$ ]]; then
+    index=$TARGET
+    if (( index >= 0 && index < ${#VALID_TARGETS[@]} )); then
+        TARGET="${VALID_TARGETS[$index]}"
+    else
+        echo "Error: target number '$TARGET' is out of range."
+        print_targets
+        exit 1
+    fi
+fi
+
+# For action:
+if [[ "$ACTION" =~ ^[0-9]+$ ]]; then
+    index=$ACTION
+    if (( index >= 0 && index < ${#VALID_ACTIONS[@]} )); then
+        ACTION="${VALID_ACTIONS[$index]}"
+    else
+        echo "Error: action number '$ACTION' is out of range."
+        print_actions
+        exit 1
+    fi
+fi
+
+requires_target "$ACTION"
+if [[ $? -eq 0 ]]; then
+    check_target "$TARGET"
+    case $? in
+        0) ;;
+        2)
+            echo "Error: '--target' cannot be empty for action '$ACTION'."
+            exit 1
+            ;;
+        1)
+            echo "Error: invalid target '$TARGET'. Valid options are: ${VALID_TARGETS[*]}"
+            exit 1
+            ;;
+    esac
+fi
+
+check_action "$ACTION"
+case $? in
+    0)
+        ;;
+    2)
+        echo "Error: '--action' cannot be empty."
+        exit 1
+        ;;
+    1)
+        echo "Error: invalid action '$ACTION'. Valid options are: ${VALID_ACTIONS[*]}"
+        exit 1
+        ;;
+esac
+
+case "$ACTION" in
+    load)
+        if [[ -z "$FILE" ]]; then
+            echo "Error: '--file' is required when '--action' is 'load'."
+            exit 1
+        elif [[ ! -f "$FILE" ]]; then
+            echo "Error: file '$FILE' does not exist or is not a regular file."
+            exit 1
+        fi
+        echo "Loading file '$FILE' to target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED" \
+            -c "program $FILE verify reset exit"
+        ;;
+    debug-server)
+        echo "Starting debug server to target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED"
+        ;;
+    reboot)
+        echo "Rebooting target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED" \
+            -c "init" \
+            -c "reset run" \
+            -c "exit"
+        ;;
+    halt)
+        echo "Halting '$FILE' to target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED" \
+            -c "init" \
+            -c "halt" \
+            -c "exit"
+        ;;
+    reset-halt)
+        echo "Resetting and halting target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED" \
+            -c "init" \
+            -c "reset halt" \
+            -c "exit"
+        ;;
+    resume)
+        echo "Resuming target '$TARGET' at speed '$SPEED'"
+        $OPENOCD_BIN -f interface/cmsis-dap.cfg \
+            -f target/$TARGET.cfg \
+            -c "adapter speed $SPEED" \
+            -c "init" \
+            -c "resume" \
+            -c "exit"
+        ;;
+    serial)
+        if [[ -z "$SERIAL_PORT" ]]; then
+            echo "Serial port is not defined"
+            exit 1
+        fi
+        echo "Connecting to serial port $SERIAL_PORT at speed $SERIAL_BAUDRATE"
+        tio -b $SERIAL_BAUDRATE $SERIAL_PORT
+        ;;
+    *)
+        echo "Unknown action. This should not happen."
+        ;;
+esac
